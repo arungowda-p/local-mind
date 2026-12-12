@@ -48,6 +48,14 @@ class Settings(BaseModel):
     chunk_overlap: int = 64
     rag_top_k: int = 5
 
+    # ── Web scraping / crawling ──────────────────────────────────────────────
+    web_cache_ttl_s: int = 6 * 3600
+    web_search_results: int = 4
+    web_fetch_budget_s: float = 30.0
+    crawl_max_pages: int = 50
+    crawl_max_depth: int = 3
+    crawl_concurrency: int = 6
+
     host: str = "127.0.0.1"
     port: int = 8766
 

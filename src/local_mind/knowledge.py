@@ -4,33 +4,15 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import chromadb
-import httpx
 from sentence_transformers import SentenceTransformer
 
 from local_mind.config import settings
 
 log = logging.getLogger(__name__)
-
-
-def _extract_text(html: str, url: str) -> str:
-    """Best-effort article extraction; falls back to BS4 if trafilatura fails."""
-    try:
-        import trafilatura
-
-        text = trafilatura.extract(html, url=url, include_comments=False)
-        if text and len(text) > 100:
-            return text
-    except Exception:
-        pass
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
-        tag.decompose()
-    return soup.get_text(separator="\n", strip=True)
 
 
 def _chunk_text(text: str, size: int, overlap: int) -> list[str]:
@@ -78,48 +60,120 @@ class KnowledgeStore:
         vecs = model.encode(texts, show_progress_bar=False, normalize_embeddings=True)
         return vecs.tolist()
 
-    def learn_url(self, url: str) -> dict[str, Any]:
-        log.info("Fetching %s", url)
-        resp = httpx.get(url, follow_redirects=True, timeout=60)
-        resp.raise_for_status()
-        text = _extract_text(resp.text, url)
+    # ── Ingestion ────────────────────────────────────────────────────────────
+    def _store(self, key: str, chunks: list[str], base_meta: dict[str, Any]) -> int:
+        """Replace all chunks for `key` (url/source) with the new ones."""
+        col = self._ensure_chroma()
+        field_name = "url" if "url" in base_meta else "source"
+        try:
+            col.delete(where={field_name: key})  # drop stale chunks from older versions
+        except Exception as e:
+            log.debug("delete-before-upsert failed for %s: %s", key, e)
+        embeddings = self._embed(chunks)
+        ids = [hashlib.sha256(f"{key}::{i}".encode()).hexdigest()[:16] for i in range(len(chunks))]
+        metas = []
+        for i in range(len(chunks)):
+            m = {k: v for k, v in base_meta.items() if v not in (None, "")}
+            m["chunk_idx"] = i
+            metas.append(m)
+        # Chroma limits batch sizes; upsert in slices.
+        step = 2000
+        for i in range(0, len(chunks), step):
+            col.upsert(
+                ids=ids[i : i + step],
+                embeddings=embeddings[i : i + step],
+                documents=chunks[i : i + step],
+                metadatas=metas[i : i + step],
+            )
+        return len(chunks)
+
+    def learn_page(self, page: Any) -> dict[str, Any]:
+        """Ingest a scraper.Page (already fetched + extracted)."""
+        text = page.text or ""
         if len(text.strip()) < 50:
-            return {"url": url, "status": "skipped", "reason": "too little text extracted"}
+            return {"url": page.url, "status": "skipped", "reason": "too little text extracted"}
         chunks = _chunk_text(text, settings.chunk_size, settings.chunk_overlap)
         if not chunks:
-            return {"url": url, "status": "skipped", "reason": "no chunks"}
-        embeddings = self._embed(chunks)
-        col = self._ensure_chroma()
-        ids = [
-            hashlib.sha256(f"{url}::{i}".encode()).hexdigest()[:16]
-            for i in range(len(chunks))
-        ]
-        col.upsert(
-            ids=ids,
-            embeddings=embeddings,
-            documents=chunks,
-            metadatas=[{"url": url, "chunk_idx": i} for i in range(len(chunks))],
+            return {"url": page.url, "status": "skipped", "reason": "no chunks"}
+        title = (page.title or "").strip()
+        if title:
+            chunks = [f"[{title}]\n{c}" for c in chunks]
+        n = self._store(
+            page.url,
+            chunks,
+            {
+                "url": page.url,
+                "title": title[:300],
+                "domain": urlparse(page.final_url or page.url).netloc,
+                "content_type": page.content_type,
+                "date": page.date,
+                "fetched_at": int(page.fetched_at),
+            },
         )
-        log.info("Stored %d chunks from %s", len(chunks), url)
-        return {"url": url, "status": "learned", "chunks": len(chunks)}
+        log.info("Stored %d chunks from %s", n, page.url)
+        return {"url": page.url, "title": title, "status": "learned", "chunks": n,
+                "words": page.word_count, "rendered": page.rendered, "cached": page.from_cache}
 
-    def learn_text(self, text: str, source: str = "paste") -> dict[str, Any]:
+    def learn_url(self, url: str, js: str = "auto", use_cache: bool = True) -> dict[str, Any]:
+        from local_mind.scraper import ScrapeError, default_fetcher, scrape
+
+        log.info("Fetching %s", url)
+        try:
+            # Explicit user request: allow LAN/intranet hosts.
+            page = scrape(url, default_fetcher(), js=js, use_cache=use_cache, allow_private=True)
+        except ScrapeError as e:
+            return {"url": url, "status": "skipped", "reason": str(e)}
+        return self.learn_page(page)
+
+    def learn_site(self, url: str, **opts: Any) -> Iterator[dict[str, Any]]:
+        """Crawl a site and ingest every page. Yields progress events."""
+        from local_mind.scraper import CrawlOptions, default_fetcher, iter_crawl
+
+        co = CrawlOptions(**{k: v for k, v in opts.items() if v is not None})
+        total_chunks = 0
+        for evt in iter_crawl(url, default_fetcher(), co):
+            if evt["type"] == "page":
+                page = evt["page"]
+                try:
+                    res = self.learn_page(page)
+                except Exception as e:
+                    res = {"url": page.url, "status": "error", "reason": str(e)[:200]}
+                total_chunks += int(res.get("chunks", 0) or 0)
+                yield {"type": "page", "depth": evt["depth"], **res}
+            elif evt["type"] == "done":
+                yield {**evt, "chunks": total_chunks}
+            else:
+                yield evt
+
+    def learn_text(self, text: str, source: str = "paste", title: str = "") -> dict[str, Any]:
         chunks = _chunk_text(text, settings.chunk_size, settings.chunk_overlap)
         if not chunks:
             return {"source": source, "status": "empty"}
-        embeddings = self._embed(chunks)
+        n = self._store(source, chunks, {"source": source, "title": title[:300]})
+        return {"source": source, "status": "learned", "chunks": n}
+
+    def forget(self, key: str) -> dict[str, Any]:
+        """Remove everything learned from a URL or source label."""
         col = self._ensure_chroma()
-        ids = [
-            hashlib.sha256(f"{source}::{i}".encode()).hexdigest()[:16]
-            for i in range(len(chunks))
-        ]
-        col.upsert(
-            ids=ids,
-            embeddings=embeddings,
-            documents=chunks,
-            metadatas=[{"source": source, "chunk_idx": i} for i in range(len(chunks))],
-        )
-        return {"source": source, "status": "learned", "chunks": len(chunks)}
+        before = col.count()
+        for field_name in ("url", "source"):
+            try:
+                col.delete(where={field_name: key})
+            except Exception:
+                pass
+        return {"key": key, "removed": before - col.count()}
+
+    def sources(self, limit: int = 500) -> list[dict[str, Any]]:
+        """List distinct learned sources with chunk counts."""
+        col = self._ensure_chroma()
+        got = col.get(include=["metadatas"], limit=200_000)
+        agg: dict[str, dict[str, Any]] = {}
+        for m in got.get("metadatas") or []:
+            key = (m or {}).get("url") or (m or {}).get("source") or "?"
+            e = agg.setdefault(key, {"key": key, "title": m.get("title", ""), "chunks": 0,
+                                     "fetched_at": m.get("fetched_at")})
+            e["chunks"] += 1
+        return sorted(agg.values(), key=lambda e: -(e.get("fetched_at") or 0))[:limit]
 
     def query(self, text: str, top_k: int | None = None) -> list[dict[str, Any]]:
         col = self._ensure_chroma()

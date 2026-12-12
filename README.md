@@ -77,18 +77,15 @@ Open **http://127.0.0.1:8766**.
 
 ### UI development (hot reload)
 
-Terminal 1:
+One command starts the backend and the Vite dev server together (installs UI
+dependencies on first run, Ctrl+C stops both):
 
-```bash
-localmind serve
+```powershell
+.\dev.ps1            # or dev.bat, or: localmind dev
+.\dev.ps1 -Open      # also opens the browser
 ```
 
-Terminal 2:
-
-```bash
-cd web-ui
-npm run dev
-```
+Options: `--port` (backend, default 8766), `--ui-port` (default 5174), `--open`, `--no-install`.
 
 Open **http://127.0.0.1:5174** (Vite proxies `/api` to the Python server).
 

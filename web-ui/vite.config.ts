@@ -11,8 +11,12 @@ export default defineConfig({
   },
   server: {
     port: 5174,
+    host: "127.0.0.1", // Node 17+ resolves "localhost" to ::1 only; keep 127.0.0.1 working
     proxy: {
-      "/api": { target: "http://127.0.0.1:8766", changeOrigin: true },
+      "/api": {
+        target: process.env.LOCALMIND_API ?? "http://127.0.0.1:8766",
+        changeOrigin: true,
+      },
     },
   },
   build: { outDir, emptyOutDir: true, sourcemap: true },

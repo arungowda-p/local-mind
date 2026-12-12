@@ -242,6 +242,139 @@ def learn_text(body: LearnTextRequest) -> dict[str, Any]:
         raise HTTPException(500, str(e))
 
 
+# ── Web scraping / crawling ──────────────────────────────────────────────────
+
+class ScrapeRequest(BaseModel):
+    url: str
+    js: str = "auto"
+    use_cache: bool = True
+    learn: bool = False
+    include_text: bool = True
+    include_links: bool = False
+
+
+class SearchRequest(BaseModel):
+    query: str
+    max_results: int = 8
+    engines: list[str] | None = None
+    learn: bool = False
+
+
+class CrawlRequest(BaseModel):
+    url: str
+    max_pages: int | None = None
+    max_depth: int | None = None
+    concurrency: int | None = None
+    include: str | None = None
+    exclude: str | None = None
+    stay_under_path: bool = False
+    same_domain: bool = True
+    use_sitemap: bool = True
+    respect_robots: bool = True
+    js: str = "auto"
+    learn: bool = True
+
+
+@app.post("/api/scrape")
+def scrape_url(body: ScrapeRequest) -> dict[str, Any]:
+    from local_mind.scraper import ScrapeError, default_fetcher, scrape
+
+    try:
+        page = scrape(body.url, default_fetcher(), js=body.js, use_cache=body.use_cache, allow_private=True)
+    except ScrapeError as e:
+        raise HTTPException(422, str(e))
+    out = page.summary(with_text=body.include_text)
+    if body.include_links:
+        out["links"] = page.links
+    if body.learn:
+        out["learned"] = knowledge.learn_page(page)
+    return out
+
+
+@app.post("/api/search")
+def web_search(body: SearchRequest) -> dict[str, Any]:
+    from local_mind.web_crawl import crawl_and_learn, engine_status, hits_as_dicts, search
+
+    if body.learn:
+        return crawl_and_learn(body.query, max_results=body.max_results)
+    hits = search(body.query, max_results=body.max_results, engines=body.engines)
+    return {"query": body.query, "results": hits_as_dicts(hits), "engines": engine_status()}
+
+
+@app.get("/api/search/engines")
+def web_search_engines() -> dict[str, Any]:
+    from local_mind.web_crawl import engine_status
+
+    return engine_status()
+
+
+@app.post("/api/crawl")
+def crawl_site(body: CrawlRequest) -> StreamingResponse:
+    """Crawl a site; streams progress as Server-Sent Events."""
+    from local_mind.scraper import CrawlOptions, default_fetcher, iter_crawl
+
+    opts = CrawlOptions(
+        max_pages=min(body.max_pages or settings.crawl_max_pages, 2000),
+        max_depth=body.max_depth if body.max_depth is not None else settings.crawl_max_depth,
+        concurrency=min(body.concurrency or settings.crawl_concurrency, 16),
+        include=body.include,
+        exclude=body.exclude,
+        stay_under_path=body.stay_under_path,
+        same_domain=body.same_domain,
+        use_sitemap=body.use_sitemap,
+        respect_robots=body.respect_robots,
+        js=body.js,
+        allow_private=True,
+    )
+
+    def gen():
+        total = 0
+        try:
+            for evt in iter_crawl(body.url, default_fetcher(), opts):
+                if evt["type"] == "page":
+                    page = evt["page"]
+                    item: dict[str, Any] = {"type": "page", "depth": evt["depth"], **page.summary()}
+                    if body.learn:
+                        try:
+                            res = knowledge.learn_page(page)
+                            item["learned"] = res.get("status")
+                            item["chunks"] = res.get("chunks", 0)
+                            total += int(res.get("chunks", 0) or 0)
+                        except Exception as e:
+                            item["learned"] = "error"
+                            item["reason"] = str(e)[:200]
+                    yield f"data: {json.dumps(item, default=str)}\n\n"
+                else:
+                    if evt["type"] == "done":
+                        evt = {**evt, "chunks": total}
+                    yield f"data: {json.dumps(evt, default=str)}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'type': 'error', 'url': body.url, 'reason': str(e)})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.delete("/api/web/cache")
+def clear_web_cache() -> dict[str, Any]:
+    from local_mind.scraper import default_fetcher
+
+    return {"removed": default_fetcher().cache_clear()}
+
+
+@app.get("/api/knowledge/sources")
+def knowledge_sources(limit: int = 500) -> list[dict[str, Any]]:
+    return knowledge.sources(limit=limit)
+
+
+class ForgetRequest(BaseModel):
+    key: str
+
+
+@app.post("/api/knowledge/forget")
+def knowledge_forget(body: ForgetRequest) -> dict[str, Any]:
+    return knowledge.forget(body.key)
+
+
 class KnowledgeQueryRequest(BaseModel):
     query: str
     top_k: int | None = None

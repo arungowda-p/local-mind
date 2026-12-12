@@ -14,6 +14,7 @@ build/
 data/models/
 data/chroma/
 data/whisper/
+data/web_cache/
 
 # UI build
 src/local_mind/ui_dist/

@@ -333,6 +333,22 @@ def _format_code_blocks(text: str) -> str:
     return _FENCE_RE.sub(_replace, text)
 
 
+_CRAWL_INTENT_RE = re.compile(
+    r"\b(crawl|spider|whole site|entire site|full site|all pages|every page|whole website|entire website)\b",
+    re.I,
+)
+
+
+def _crawl_done_msg(url: str, done: dict[str, Any]) -> str:
+    pages = done.get("pages", 0)
+    if not pages:
+        return f"I couldn't crawl any pages from {url}."
+    return (
+        f"Crawled {pages} pages from {url} and stored {done.get('chunks', 0)} chunks "
+        f"in {done.get('elapsed', 0)}s ({done.get('errors', 0)} errors). Ask me anything about it."
+    )
+
+
 def _extract_url(text: str) -> str | None:
     m = re.search(r"https?://\S+", text)
     return m.group(0).rstrip(".,;:!?)\"'") if m else None
@@ -356,6 +372,18 @@ def smart_chat(
     # Auto-learn URL if the engine says so
     if action == "learn_url":
         url = _extract_url(user_message)
+        if url and _CRAWL_INTENT_RE.search(user_message):
+            done = {}
+            for evt in knowledge.learn_site(url, max_pages=settings.crawl_max_pages,
+                                            max_depth=settings.crawl_max_depth,
+                                            concurrency=settings.crawl_concurrency):
+                if evt["type"] == "done":
+                    done = evt
+            return {
+                "role": "assistant",
+                "content": _crawl_done_msg(url, done),
+                "decision": decision,
+            }
         if url:
             result = knowledge.learn_url(url)
             learn_msg = (
@@ -458,6 +486,19 @@ def smart_chat_stream(
     # Auto-learn
     if action == "learn_url":
         url = _extract_url(user_message)
+        if url and _CRAWL_INTENT_RE.search(user_message):
+            yield {"type": "token", "token": f"Crawling {url} …\n\n"}
+            done = {}
+            for evt in knowledge.learn_site(url, max_pages=settings.crawl_max_pages,
+                                            max_depth=settings.crawl_max_depth,
+                                            concurrency=settings.crawl_concurrency):
+                if evt["type"] == "page" and evt.get("status") == "learned":
+                    yield {"type": "token", "token": f"- {evt.get('title') or evt['url']} ({evt.get('chunks', 0)} chunks)\n"}
+                elif evt["type"] == "done":
+                    done = evt
+            yield {"type": "token", "token": "\n" + _crawl_done_msg(url, done)}
+            yield {"type": "done"}
+            return
         if url:
             result = knowledge.learn_url(url)
             msg = (
